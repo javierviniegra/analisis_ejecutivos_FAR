@@ -106,6 +106,14 @@ class FillRateTests(SimpleTestCase):
         self.assertEqual((i.cumplen, i.total, i.sin_fecha, i.pendientes, i.valor), (1, 3, 1, 1, D(1) / D(3)))
         self.assertEqual(i.estado, ROJO)
 
+    def test_reglas_documentadas(self):
+        """Every indicator carries its rule text, with the thresholds of the code."""
+        self.assertEqual(set(fr.REGLAS), {"pedidos", "fill_rate", "completos", "a_tiempo", "faltantes", "categoria"})
+        for clave in ("fill_rate", "completos", "a_tiempo"):
+            self.assertIn("verde desde 98%, amarillo desde 95%", fr.REGLAS[clave])
+        self.assertIn("qty_received", fr.REGLAS["fill_rate"])
+        self.assertIn("date_planned", fr.REGLAS["a_tiempo"])
+
     def test_semaforo(self):
         self.assertEqual([fr.estado(D(v)) for v in ("1.02", "0.98", "0.979", "0.95", "0.9499")],
                          [VERDE, VERDE, NARANJA, NARANJA, ROJO])
