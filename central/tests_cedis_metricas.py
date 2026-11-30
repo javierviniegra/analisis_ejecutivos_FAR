@@ -14,11 +14,15 @@ from .motor.periodo import Periodo, TipoPeriodo
 AHORA = datetime(2026, 11, 10, 9, 0)
 
 
-def _orden(nombre, lineas, cantidades=(), extras=(), sucursal="Acoxpa", proveedor=rc.BODEGON):
+def _orden(nombre, lineas, cantidades=(), extras=(), sucursal="Acoxpa", proveedor=rc.BODEGON, comprometida=None,
+           recibida_en=None):
+    """lineas: (product, quantity now, delivered, unit[, price])."""
     o = rc.Orden(nombre, sucursal, proveedor, "purchase", AHORA, AHORA, D("0"))
-    o.lineas = [rc.LineaPedido(p, D(q), D(e), rc.producto_base(p)) for p, q, e in lineas]
+    o.lineas = [rc.LineaPedido(p, D(q), D(e), rc.producto_base(p), u, "Cat " + u, D(resto[0]) if resto else None,
+                               rc.RECIBIDO_SUCURSAL) for p, q, e, u, *resto in lineas]
     o.cantidades = [rc.CambioCantidad(AHORA, "u", p, D(a), D(n), None, quien) for p, a, n, quien in cantidades]
     o.extras = [rc.LineaExtra(AHORA, "u", p, None, None, None, quien) for p, quien in extras]
+    o.comprometida, o.recibida_en = comprometida, recibida_en
     return o
 
 
@@ -31,50 +35,82 @@ class ProductoBaseTests(SimpleTestCase):
         self.assertNotEqual(rc.producto_base("Salsa Inglesa 2.2 Lt Ind"), rc.producto_base("Salsa Tipo Inglesa 3.9 Lt Ind"))
 
 
+def _oc(orden, pid, nombre, qty, recibida, uom="Units", precio=10):
+    return {"order_id": [orden, f"P{orden}"], "product_id": [pid, nombre], "name": "", "product_qty": qty,
+            "qty_received": recibida, "price_unit": precio, "product_uom": [1, uom]}
+
+
+def _so(orden, pid, nombre, qty, entregada, uom="Units", precio=10):
+    return {"order_id": [orden, f"S{orden}"], "product_id": [pid, nombre], "name": "", "product_uom_qty": qty,
+            "qty_delivered": entregada, "price_unit": precio, "product_uom": [1, uom]}
+
+
 class LineasPedidoTests(SimpleTestCase):
-    def test_oc_de_sucursal_contra_lo_entregado_en_su_pedido_de_venta(self):
-        oc = [{"order_id": [1, "P1"], "product_id": [7705, "Contenedor Kraft 45x33.5 cm Ind"], "name": "", "product_qty": 200},
-              {"order_id": [1, "P1"], "product_id": [60, "Jarabe de Horchata .750 lt"], "name": "", "product_qty": 1.5}]
-        so = [{"order_id": [9, "S9"], "product_id": [4810, "Contenedor Kraft 45x33.5 cm"], "name": "",
-               "product_uom_qty": 200, "qty_delivered": 180},
-              {"order_id": [8, "S8"], "product_id": [5, "Chorizo"], "name": "", "product_uom_qty": 4.7, "qty_delivered": 4.7},
-              {"order_id": [8, "S8"], "product_id": [5, "Chorizo"], "name": "", "product_uom_qty": 1, "qty_delivered": 0}]
-        salida = rc.lineas_pedido(oc, so, {1: 9})
-        self.assertEqual(salida[("oc", 1)], [
-            rc.LineaPedido("Contenedor Kraft 45x33.5 cm Ind", D("200"), D("180"), "contenedor kraft 45x33.5 cm"),
-            rc.LineaPedido("Jarabe de Horchata .750 lt", D("1.5"), D("0"), "jarabe de horchata .750 lt")])
-        self.assertEqual(salida[("so", 8)], [rc.LineaPedido("Chorizo", D("5.7"), D("4.7"), "chorizo")])
+    def test_recibido_por_la_sucursal_o_entregado_por_el_cedis(self):
+        oc = [_oc(1, 7705, "Contenedor Kraft 45x33.5 cm Ind", 200, 150), _oc(2, 7705, "Contenedor Kraft 45x33.5 cm Ind", 100, 0),
+              _oc(2, 60, "Queso Gouda", 5, 0, "kg")]
+        so = [_so(9, 7705, "Contenedor Kraft 45x33.5 cm Ind", 200, 200), _so(10, 4810, "Contenedor Kraft 45x33.5 cm", 100, 90),
+              _so(10, 60, "Queso Gouda", 5, 4.5, "kg"),
+              _so(8, 5, "Chorizo", 4.7, 4.7, "kg"), _so(8, 5, "Chorizo", 1, 0, "kg")]
+        salida = rc.lineas_pedido(oc, so, {1: 9, 2: 10}, recibidas={1}, categorias={5: "Embutidos"})
+        # validated receipt: what the branch received
+        self.assertEqual([(l.entregada, l.fuente) for l in salida[("oc", 1)]], [(D("150"), rc.RECIBIDO_SUCURSAL)])
+        # no validated receipt: what the CEDIS delivered, by product base and unit ("X Ind" = "X")
+        self.assertEqual([(l.producto, l.unidad, l.entregada, l.fuente) for l in salida[("oc", 2)]],
+                         [("Contenedor Kraft 45x33.5 cm Ind", "Units", D("90"), rc.ENTREGADO_CEDIS),
+                          ("Queso Gouda", "kg", D("4.5"), rc.ENTREGADO_CEDIS)])
+        chorizo = salida[("so", 8)]
+        self.assertEqual([(l.pedida, l.entregada, l.unidad, l.categoria, l.precio) for l in chorizo],
+                         [(D("5.7"), D("4.7"), "kg", "Embutidos", D("10"))])
+        self.assertEqual(salida[("oc", 2)][1].categoria, rc.SIN_CATEGORIA)
         self.assertNotIn(("so", 9), salida)  # read through its purchase order
 
 
 class FillRateTests(SimpleTestCase):
-    def test_lo_que_pidio_la_sucursal(self):
-        o = _orden("P1", [("Queso Gouda", "8", "8"), ("Chorizo", "5", "5"), ("Pan", "10", "10"), ("Sal", "0", "0")],
-                   cantidades=[("Queso Gouda", "10", "8", rc.CEDIS),  # CEDIS cut: the branch ordered 10
-                               ("Chorizo", "3", "5", rc.SUCURSAL)],  # the branch's own change counts
-                   extras=[("Pan", rc.CEDIS)])  # added by the CEDIS: not ordered
-        self.assertEqual(fr.pedido_por_sucursal(o), [("queso gouda", "Queso Gouda", D("10"), D("8")),
-                                                     ("chorizo", "Chorizo", D("5"), D("5"))])
+    def test_lo_pedido_es_lo_de_la_confirmacion(self):
+        o = _orden("P1", [("Queso Gouda", "8", "8", "kg"), ("Chorizo", "5", "5", "kg"), ("Pan", "10", "10", "Units"),
+                          ("Sal", "0", "0", "kg")],
+                   cantidades=[("Queso Gouda", "10", "8", rc.CEDIS),  # cut by the CEDIS: 10 requested
+                               ("Chorizo", "3", "5", rc.SUCURSAL),  # raised by the branch: 3 requested
+                               ("Sal", "2", "0", rc.SUCURSAL)],  # cut by the branch: 2 requested, none delivered
+                   extras=[("Pan", rc.CEDIS)])  # added after confirming: not in the original order
+        self.assertEqual([(l.producto, l.pedida, l.entregada) for l in fr.lineas_originales(o)],
+                         [("Queso Gouda", D("10"), D("8")), ("Chorizo", D("3"), D("5")), ("Sal", D("2"), D("0"))])
 
-    def test_por_producto_en_el_periodo_y_promedio_simple(self):
-        ordenes = [_orden("P1", [("Queso Gouda Ind", "10", "8"), ("Chorizo", "5", "6")]),
-                   _orden("P2", [("Queso Gouda", "10", "10")], sucursal="Tepeyac"),
-                   _orden("S3", [("Empanada de Carne", "100", "90")], proveedor=rc.EMPANADAS)]
-        productos = {(p.proveedor, p.producto): p for p in fr.por_producto(ordenes)}
-        gouda = productos[(rc.BODEGON, "Queso Gouda Ind")]  # both variants together, over both orders
-        self.assertEqual((gouda.pedida, gouda.entregada, gouda.fill, gouda.pedidos), (D("20"), D("18"), D("0.9"), 2))
-        self.assertEqual(productos[(rc.BODEGON, "Chorizo")].fill, D("1"))  # capped at 100%
+    def test_por_unidad_sin_tope_y_productos(self):
+        ordenes = [_orden("P1", [("Queso Gouda Ind", "10", "8", "kg", "150"), ("Chorizo", "5", "6", "kg"),
+                                 ("Servilleta", "1000", "500", "Units", "2")]),
+                   _orden("P2", [("Queso Gouda", "10", "10", "kg", "150")], sucursal="Tepeyac"),
+                   _orden("S3", [("Empanada de Carne", "100", "90", "Units", "29")], proveedor=rc.EMPANADAS)]
         r = fr.resumen(rc.DatosCedis(date(2026, 11, 9), date(2026, 11, 15), ordenes, ["Acoxpa", "Tepeyac"], {}, 0))
-        self.assertEqual(r.total.fill, (D("0.9") + D("1") + D("0.9")) / 3)
-        self.assertEqual([(f.grupo, f.fill) for f in r.por_proveedor], [(rc.BODEGON, D("0.95")), (rc.EMPANADAS, D("0.9"))])
-        self.assertEqual([(f.grupo, f.fill) for f in r.por_sucursal], [("Acoxpa", (D("0.8") + D("1") + D("0.9")) / 3),
-                                                                       ("Tepeyac", D("1"))])
-        self.assertEqual(r.sin_entrega, 0)
+        # within each unit; a surplus (Chorizo 6 of 5) is not capped
+        self.assertEqual([(f.unidad, f.fill) for f in r.total.fill], [("Units", D("590") / D("1100")), ("kg", D("24") / D("25"))])
+        self.assertEqual([(f.unidad, f.fill) for f in r.por_sucursal[1].fill], [("kg", D("1"))])
+        gouda = next(p for p in r.productos if p.base == "queso gouda")
+        self.assertEqual((gouda.pedida, gouda.entregada, gouda.faltante, gouda.valor_faltante, gouda.pedidos),
+                         (D("20"), D("18"), D("2"), D("300"), 2))
+        self.assertEqual([p.producto for p in fr.faltantes(r.productos)], ["Servilleta", "Queso Gouda Ind", "Empanada de Carne"])
+        self.assertEqual([(f.grupo, f.unidad) for f in r.por_categoria], [("Cat Units", "Units"), ("Cat kg", "kg")])
+        self.assertEqual(r.lineas_por_fuente, {rc.RECIBIDO_SUCURSAL: 5})
+        # complete orders: only Tepeyac's (a partly delivered order never counts)
+        self.assertEqual((r.total.completos.cumplen, r.total.completos.total), (1, 3))
+
+    def test_a_tiempo(self):
+        dia = lambda d: datetime(2026, 11, d, 10, 0)  # noqa: E731
+        ordenes = [_orden("P1", [("A", "1", "1", "kg")], comprometida=dia(10), recibida_en=dia(10)),  # on time
+                   _orden("P2", [("A", "1", "1", "kg")], comprometida=dia(10), recibida_en=dia(11)),  # late
+                   _orden("P3", [("A", "1", "0", "kg")], comprometida=dia(10)),  # not received, day passed: late
+                   _orden("P4", [("A", "1", "0", "kg")], comprometida=dia(20)),  # not received yet: pending
+                   _orden("S5", [("A", "1", "1", "kg")])]  # CEDIS capture: no committed date
+        i = fr.a_tiempo("Total", ordenes, leido_en=dia(15))
+        self.assertEqual((i.cumplen, i.total, i.sin_fecha, i.pendientes, i.valor), (1, 3, 1, 1, D(1) / D(3)))
+        self.assertEqual(i.estado, ROJO)
 
     def test_semaforo(self):
-        self.assertEqual([fr.estado(D(v)) for v in ("0.98", "0.979", "0.95", "0.9499")], [VERDE, NARANJA, NARANJA, ROJO])
+        self.assertEqual([fr.estado(D(v)) for v in ("1.02", "0.98", "0.979", "0.95", "0.9499")],
+                         [VERDE, VERDE, NARANJA, NARANJA, ROJO])
         self.assertIsNone(fr.estado(None))
-        self.assertIsNone(fr.fill("Vacío", []).fill)
+        self.assertIsNone(fr.pedidos_completos("Vacío", []).valor)
 
 
 class InflacionInsumosTests(SimpleTestCase):

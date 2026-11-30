@@ -129,7 +129,8 @@ def lineas(cli: OdooLectura, order_ids: list[int]) -> list[dict]:
     salida = []
     for i in range(0, len(order_ids), LOTE):
         salida += cli.leer_todo("purchase.order.line", [["order_id", "in", order_ids[i:i + LOTE]]],
-                                ["order_id", "product_id", "name", "product_qty", "qty_received", "price_unit"])
+                                ["order_id", "product_id", "name", "product_qty", "qty_received", "price_unit",
+                                 "product_uom"])
     return salida
 
 
@@ -154,7 +155,8 @@ def ordenes_por_id(cli: OdooLectura, ids: list[int]) -> list[dict]:
     salida = []
     for i in range(0, len(ids), LOTE):
         salida += cli.leer_todo("purchase.order", [["id", "in", ids[i:i + LOTE]]],
-                                ["name", "company_id", "partner_id", "state", "create_date", "date_approve", "amount_untaxed"])
+                                ["name", "company_id", "partner_id", "state", "create_date", "date_approve", "amount_untaxed",
+                                 "date_planned", "effective_date"])
     return salida
 
 
@@ -170,7 +172,19 @@ def lineas_venta(cli: OdooLectura, ids: list[int]) -> list[dict]:
     salida = []
     for i in range(0, len(ids), LOTE):
         salida += cli.leer_todo("sale.order.line", [["order_id", "in", ids[i:i + LOTE]]],
-                                ["order_id", "product_id", "name", "product_uom_qty", "qty_delivered", "price_unit"])
+                                ["order_id", "product_id", "name", "product_uom_qty", "qty_delivered", "price_unit",
+                                 "product_uom"])
+    return salida
+
+
+def categorias_de(cli: OdooLectura, product_ids: list[int]) -> dict[int, str]:
+    """Product id -> its Odoo product category name."""
+    salida = {}
+    for i in range(0, len(product_ids), LOTE):
+        for p in cli.llamar("product.product", "read", product_ids[i:i + LOTE], fields=["categ_id"],
+                            context={**cli._contexto, "active_test": False}):
+            if p.get("categ_id"):
+                salida[p["id"]] = p["categ_id"][1]
     return salida
 
 

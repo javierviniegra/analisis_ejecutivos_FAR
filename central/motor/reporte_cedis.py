@@ -94,13 +94,23 @@ class CambioMonto:
 
 @dataclass(frozen=True)
 class LineaPedido:
-    """One product of an order as it stands when read: the quantity ordered now
-    (after every change), and what the provider delivered (its sales order's
-    `qty_delivered`). Used by the fill rate (`fill_rate.py`)."""
+    """One product (in one unit of measure) of an order as it stands when read:
+    the quantity ordered now (after every change) and the quantity delivered
+    (`fuente` says which: what the branch received and validated, or what the
+    CEDIS delivered). Used by the fill rate (`fill_rate.py`)."""
     producto: str  # as the order (and its change history) names it
     pedida: Decimal
     entregada: Decimal
     base: str = ""  # `producto_base`: the same product whatever its variant ("X Ind" = "X")
+    unidad: str = ""  # Odoo unit of measure of the line (kg, Units, L...)
+    categoria: str = ""  # Odoo product category
+    precio: Decimal | None = None  # line unit price (shortfall value)
+    fuente: str = ""  # RECIBIDO_SUCURSAL / ENTREGADO_CEDIS
+
+
+RECIBIDO_SUCURSAL = "Recibido por la sucursal"  # purchase line qty_received (receipt validated in Odoo)
+ENTREGADO_CEDIS = "Entregado por el CEDIS"  # sales line qty_delivered (no validated receipt of the branch)
+SIN_CATEGORIA = "Sin categoría"
 
 
 @dataclass
@@ -117,6 +127,8 @@ class Orden:
     montos: list[CambioMonto] = field(default_factory=list)
     origen: str = DE_OC  # the branch's purchase order, or captured directly by the CEDIS
     lineas: list[LineaPedido] = field(default_factory=list)
+    comprometida: datetime | None = None  # committed arrival (branch purchase order's date_planned), Mexico City
+    recibida_en: datetime | None = None  # first validated receipt of the branch (purchase order's effective_date)
 
     def cambios(self):
         return [*self.cantidades, *self.extras, *self.montos]
@@ -432,40 +444,54 @@ def producto_base(nombre: str) -> str:
     return _KIT.sub("", texto)
 
 
-def lineas_pedido(lineas_oc: list[dict], lineas_so: list[dict], venta_de_oc: dict[int, int]) -> dict[tuple, list]:
-    """Ordered and delivered quantity per product of every order (pure):
-    {("oc", purchase order id) | ("so", sales order id): [LineaPedido]}. An order
-    from a branch's purchase order takes the quantity ordered from that purchase
-    order (its product names, as its change history writes them) and the
-    delivered one from the provider's sales order it generated (`venta_de_oc`:
-    purchase order id -> sales order id), matched by `producto_base`; an order
-    captured by the CEDIS takes both from its sales order. Several lines of one
-    product are added up."""
-    entregado = defaultdict(lambda: defaultdict(lambda: Decimal("0")))  # so id -> base product -> delivered
-    pedido_so = defaultdict(lambda: defaultdict(lambda: Decimal("0")))
-    nombre_so = defaultdict(dict)
-    for ln in lineas_so:
-        nombre = _producto(ln)[1]
-        base = producto_base(nombre)
-        so = ln["order_id"][0]
-        nombre_so[so].setdefault(base, nombre)
-        entregado[so][base] += Decimal(str(ln["qty_delivered"]))
-        pedido_so[so][base] += Decimal(str(ln["product_uom_qty"]))
-    pedido_oc = defaultdict(lambda: defaultdict(lambda: Decimal("0")))
-    nombre_oc = defaultdict(dict)
-    for ln in lineas_oc:
-        nombre = _producto(ln)[1]
-        base = producto_base(nombre)
-        nombre_oc[ln["order_id"][0]].setdefault(base, nombre)
-        pedido_oc[ln["order_id"][0]][base] += Decimal(str(ln["product_qty"]))
+def lineas_pedido(lineas_oc: list[dict], lineas_so: list[dict], venta_de_oc: dict[int, int],
+                  recibidas: set[int] = frozenset(), categorias: dict | None = None) -> dict[tuple, list]:
+    """Ordered and delivered quantity per product and unit of every order (pure):
+    {("oc", purchase order id) | ("so", sales order id): [LineaPedido]}.
+
+    Owner, 2026-11-30: delivered = what the branch received and validated
+    (purchase line `qty_received`) for a branch purchase order with a validated
+    receipt (`recibidas`); otherwise -- receipt not validated yet, or an order
+    captured by the CEDIS -- what the CEDIS delivered (sales line
+    `qty_delivered`; for a purchase order, its generated sales order,
+    `venta_de_oc`, matched by `producto_base` and unit). Several lines of one
+    product and unit are added up. `categorias`: product id -> category."""
+    categorias = categorias or {}
+    cero = Decimal("0")
+
+    def agrupar(lineas, pedida, entregada):
+        salida = defaultdict(dict)  # order -> (base, unit) -> dict
+        for ln in lineas:
+            pid, nombre = _producto(ln)
+            unidad = ln["product_uom"][1] if ln.get("product_uom") else ""
+            fila = salida[ln["order_id"][0]].setdefault((producto_base(nombre), unidad), dict(
+                nombre=nombre, pedida=cero, entregada=cero, precio=Decimal(str(ln.get("price_unit") or 0)),
+                categoria=categorias.get(pid, SIN_CATEGORIA) if isinstance(pid, int) else SIN_CATEGORIA))
+            fila["pedida"] += Decimal(str(ln[pedida]))
+            fila["entregada"] += Decimal(str(ln[entregada]))
+        return salida
+
+    so = agrupar(lineas_so, "product_uom_qty", "qty_delivered")
+    oc = agrupar(lineas_oc, "product_qty", "qty_received")
+
+    def linea(clave, f, entregada, fuente):
+        return LineaPedido(f["nombre"], f["pedida"], entregada, clave[0], clave[1], f["categoria"], f["precio"], fuente)
+
     salida = {}
-    for oc, productos in pedido_oc.items():
-        so = entregado.get(venta_de_oc.get(oc), {})
-        salida[("oc", oc)] = [LineaPedido(nombre_oc[oc][b], q, so.get(b, Decimal("0")), b) for b, q in productos.items()]
+    for orden, productos in oc.items():
+        if orden in recibidas:
+            salida[("oc", orden)] = [linea(k, f, f["entregada"], RECIBIDO_SUCURSAL) for k, f in productos.items()]
+        else:
+            venta = so.get(venta_de_oc.get(orden), {})
+            por_base = defaultdict(lambda: cero)
+            for (b, _), f in venta.items():
+                por_base[b] += f["entregada"]
+            salida[("oc", orden)] = [linea(k, f, venta[k]["entregada"] if k in venta else por_base[k[0]], ENTREGADO_CEDIS)
+                                     for k, f in productos.items()]
     de_oc = set(venta_de_oc.values())
-    for so, productos in pedido_so.items():
-        if so not in de_oc:
-            salida[("so", so)] = [LineaPedido(nombre_so[so][b], q, entregado[so][b], b) for b, q in productos.items()]
+    for orden, productos in so.items():
+        if orden not in de_oc:
+            salida[("so", orden)] = [linea(k, f, f["entregada"], ENTREGADO_CEDIS) for k, f in productos.items()]
     return salida
 
 
@@ -565,7 +591,9 @@ def leer(sucursales: list, desde: date, hasta: date, clientes: list[FilaCliente]
                                   + [venta_de_oc[o["id"]] for o in validas if o["id"] in venta_de_oc])
     lineas_oc = por_producto(crudas_oc, "product_qty", "qty_received")
     lineas_so = por_producto(crudas_so, "product_uom_qty", "qty_delivered")
-    entregas = lineas_pedido(crudas_oc, crudas_so, venta_de_oc)
+    recibidas = {o["id"] for o in validas if o.get("effective_date")}
+    categorias = odoo.categorias_de(cli, list({ln["product_id"][0] for ln in crudas_oc + crudas_so if ln["product_id"]}))
+    entregas = lineas_pedido(crudas_oc, crudas_so, venta_de_oc, recibidas, categorias)
     agrupar = defaultdict(list)
     for m in msgs_oc:
         agrupar[("oc", m["res_id"])].append(m)
@@ -577,6 +605,8 @@ def leer(sucursales: list, desde: date, hasta: date, clientes: list[FilaCliente]
                       odoo.a_cdmx(o["create_date"]), odoo.a_cdmx(o["date_approve"]), Decimal(str(o["amount_untaxed"])),
                       origen=DE_OC)
         orden.lineas = entregas.get(("oc", o["id"]), [])
+        orden.comprometida = odoo.a_cdmx(o.get("date_planned"))
+        orden.recibida_en = odoo.a_cdmx(o.get("effective_date"))
         datos.ordenes.append(interpretar(orden, agrupar[("oc", o["id"])], montos, lineas_oc[o["id"]], odoo.a_cdmx, quien))
     for p, _, destino in asignados:
         orden = Orden(p["name"], destino, nombre_compania[p["company_id"][0]], p["state"],
